@@ -378,12 +378,17 @@ def gateway(
     """Start the openmiao gateway."""
     from openmiao.config.loader import load_config, get_data_dir
     from openmiao.bus.queue import MessageBus
+    from openmiao.bus.events import OutboundMessage
     from openmiao.agent.loop import AgentLoop
     from openmiao.channels.manager import ChannelManager
     from openmiao.session.manager import SessionManager
     from openmiao.cron.service import CronService
     from openmiao.cron.types import CronJob, CronSchedule
     from openmiao.heartbeat.service import HeartbeatService
+    from openmiao.business.db import BusinessDB
+    from openmiao.revenue.kpi import calculate_kpis
+    from openmiao.revenue.alerts import detect_alerts
+    from openmiao.revenue.digest import build_digest, format_digest_for_channel
     
     if verbose:
         import logging
@@ -395,6 +400,7 @@ def gateway(
     bus = MessageBus()
     provider = _make_provider(config)
     session_manager = SessionManager(config.workspace_path)
+    business_db = BusinessDB(get_data_dir() / "data" / "openmiao.db")
     
     # Create cron service first (callback set after agent creation)
     cron_store_path = get_data_dir() / "cron" / "jobs.json"
@@ -418,9 +424,37 @@ def gateway(
         session_manager=session_manager,
     )
     
+    async def _compute_digest(channel: str | None = None) -> tuple[str, list[dict]]:
+        records = business_db.list_revenue_records()
+        profile = business_db.get_business_profile()
+        kpis = calculate_kpis(records, window="30d")
+        alerts = detect_alerts(kpis, business_db.list_alert_rules(enabled_only=True))
+        digest = build_digest(kpis, alerts, business_name=profile.name or "your business")
+        digest = format_digest_for_channel(digest, channel=channel)
+        return digest, alerts
+
     # Set cron callback (needs agent)
     async def on_cron_job(job: CronJob) -> str | None:
         """Execute a cron job through the agent."""
+        if job.name == "daily-digest":
+            channel = job.payload.channel or "cli"
+            chat_id = job.payload.to or "direct"
+
+            if channel == "whatsapp" and chat_id == "direct":
+                if config.channels.whatsapp.allow_from:
+                    chat_id = config.channels.whatsapp.allow_from[0]
+
+            digest, _alerts = await _compute_digest(channel=channel)
+            if job.payload.deliver and chat_id and channel in channels.enabled_channels:
+                await bus.publish_outbound(
+                    OutboundMessage(
+                        channel=channel,
+                        chat_id=chat_id,
+                        content=digest,
+                    )
+                )
+            return digest
+
         response = await agent.process_direct(
             job.payload.message,
             session_key=f"cron:{job.id}",
@@ -428,7 +462,6 @@ def gateway(
             chat_id=job.payload.to or "direct",
         )
         if job.payload.deliver and job.payload.to:
-            from openmiao.bus.events import OutboundMessage
             await bus.publish_outbound(OutboundMessage(
                 channel=job.payload.channel or "cli",
                 chat_id=job.payload.to,
@@ -438,8 +471,29 @@ def gateway(
     cron.on_job = on_cron_job
     
     # Create heartbeat service
+    last_alert_fingerprint: str = ""
+
     async def on_heartbeat(prompt: str) -> str:
         """Execute heartbeat through the agent."""
+        nonlocal last_alert_fingerprint
+        digest, alerts = await _compute_digest(channel="whatsapp")
+        current_fingerprint = "|".join(sorted(a.get("message", "") for a in alerts))
+        if (
+            alerts
+            and current_fingerprint
+            and current_fingerprint != last_alert_fingerprint
+            and config.channels.whatsapp.enabled
+            and config.channels.whatsapp.allow_from
+            and "whatsapp" in channels.enabled_channels
+        ):
+            await bus.publish_outbound(
+                OutboundMessage(
+                    channel="whatsapp",
+                    chat_id=config.channels.whatsapp.allow_from[0],
+                    content=f"proactive alert check:\n\n{digest}",
+                )
+            )
+            last_alert_fingerprint = current_fingerprint
         return await agent.process_direct(prompt, session_key="heartbeat")
     
     heartbeat = HeartbeatService(
@@ -997,8 +1051,13 @@ def sheets_write(
     row: int = typer.Option(..., "--row"),
     values: str = typer.Option(..., "--values", help="Comma-separated values"),
     sheet_name: str = typer.Option("Sheet1", "--sheet"),
+    yes: bool = typer.Option(False, "--yes", help="Skip confirmation prompt"),
 ):
     """Write a row to a spreadsheet."""
+    if row <= 1 and not yes:
+        if not typer.confirm("You are editing a header/high-impact row. Continue?", default=False):
+            console.print("Cancelled.")
+            return
     _, _, write_tool, _, _ = _sheet_tools()
     row_values = [v.strip() for v in values.split(",")]
     result = asyncio.run(
@@ -1013,8 +1072,12 @@ def sheets_formula(
     cell: str = typer.Option(..., "--cell"),
     formula: str = typer.Option(..., "--formula"),
     sheet_name: str = typer.Option("Sheet1", "--sheet"),
+    yes: bool = typer.Option(False, "--yes", help="Skip confirmation prompt"),
 ):
     """Apply a formula in an XLSX file."""
+    if not yes and not typer.confirm(f"Apply formula to {cell.upper()}?", default=True):
+        console.print("Cancelled.")
+        return
     _, _, _, formula_tool, _ = _sheet_tools()
     result = asyncio.run(
         formula_tool.execute(path=path, cell=cell, formula=formula, sheet_name=sheet_name)
@@ -1032,6 +1095,21 @@ def sheets_preview(
     _, _, _, _, preview_tool = _sheet_tools()
     result = asyncio.run(preview_tool.execute(path=path, sheet_name=sheet_name, rows=rows))
     console.print(result)
+
+
+@sheets_app.command("undo")
+def sheets_undo(
+    path: str = typer.Option(..., "--path", "-p", help="Original spreadsheet path"),
+):
+    """Restore the latest .bak backup created by sheet edits."""
+    import shutil
+    backup = Path(path).expanduser().resolve().with_suffix(Path(path).suffix + ".bak")
+    target = Path(path).expanduser().resolve()
+    if not backup.exists():
+        console.print(f"[red]No backup found at {backup}[/red]")
+        return
+    shutil.copy2(backup, target)
+    console.print(f"[green]✓[/green] Restored backup from {backup}")
 
 
 # ============================================================================
